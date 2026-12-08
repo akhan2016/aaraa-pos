@@ -347,6 +347,13 @@ function makeInvoiceMeta(seq, date, name, mobile, basis, amount) {
   return { seq, no: `AC/${invoiceFinancialYear(date)}/${String(seq).padStart(4, '0')}`, customerName: name, customerMobile: mobile, basis: basis || 'full', amount };
 }
 
+// Offline sale: a temporary number (with a T) until the real one can be taken from the database.
+function makeTempInvoiceMeta(date, name, mobile, basis, amount) {
+  const fy = invoiceFinancialYear(date);
+  const code = (Date.now() % 1679616).toString(36).toUpperCase().padStart(4, '0');
+  return { seq: 0, no: `AC/${fy}/T-${code}`, temp: true, fy, customerName: name, customerMobile: mobile, basis: basis || 'full', amount };
+}
+
 function numberToWordsIN(num) {
   const ones = ['', 'One', 'Two', 'Three', 'Four', 'Five', 'Six', 'Seven', 'Eight', 'Nine', 'Ten', 'Eleven', 'Twelve', 'Thirteen', 'Fourteen', 'Fifteen', 'Sixteen', 'Seventeen', 'Eighteen', 'Nineteen'];
   const tens = ['', '', 'Twenty', 'Thirty', 'Forty', 'Fifty', 'Sixty', 'Seventy', 'Eighty', 'Ninety'];
@@ -866,6 +873,7 @@ const supa = (() => {
   }
   async function hydrate() {
     const out = { products: [], sales: [] };
+    await loadOutbox();
     for (const name of ['products', 'sales']) {
       try {
         const c = await localStore.get(CACHE_KEY(name));
@@ -961,11 +969,16 @@ const supa = (() => {
   async function rest(path, opts = {}) {
     if (!session) throw new Error('Not signed in');
     if (session.expires_at - 30 < Date.now() / 1000) await refresh();
-    const go = () =>
-      fetch(`${SUPABASE_URL}/rest/v1/${path}`, {
-        ...opts,
-        headers: { apikey: SUPABASE_KEY, Authorization: `Bearer ${session.access_token}`, 'Content-Type': 'application/json', ...(opts.headers || {}) },
-      });
+    const { timeout, ...fetchOpts } = opts;
+    const go = () => {
+      const ctl = new AbortController();
+      const timer = setTimeout(() => ctl.abort(), timeout || 25000);
+      return fetch(`${SUPABASE_URL}/rest/v1/${path}`, {
+        ...fetchOpts,
+        signal: ctl.signal,
+        headers: { apikey: SUPABASE_KEY, Authorization: `Bearer ${session.access_token}`, 'Content-Type': 'application/json', ...(fetchOpts.headers || {}) },
+      }).finally(() => clearTimeout(timer));
+    };
     let res = await go();
     if (res.status === 401) {
       await refresh();
@@ -1016,24 +1029,149 @@ const supa = (() => {
       results.forEach((rows) => rows.forEach((r) => next.set(r.id, { updated_at: r.updated_at, data: r.data })));
     }
     for (const id of next.keys()) if (!next.get(id).data) next.delete(id);
+    // Changes still waiting to upload must not disappear from the screen.
+    for (const op of outbox) {
+      if (op.name !== name) continue;
+      if (op.kind === 'del') {
+        if (next.delete(op.id)) changed = true;
+      } else {
+        const h = have.get(op.id);
+        if (!h || h.updated_at !== '') changed = true;
+        next.set(op.id, { updated_at: '', data: op.data });
+      }
+    }
     return { changed, next, list: Array.from(next.values()).map((v) => v.data) };
   }
   function commit(name, res) {
     caches[name] = res.next;
     persist(name);
   }
+  // ---- Offline outbox: changes that could not reach the database wait here and upload later. ----
+  const OUTBOX_KEY = 'aaraa_outbox';
+  let outbox = []; // [{ name, id, kind: 'set'|'del', data, realSeq, err }]
+  let flushing = false;
+  let flushTimer = null;
+  let outboxListener = null;
+  let wasPending = false;
+  function isNetErr(e) {
+    return !!e && (e.name === 'AbortError' || e instanceof TypeError || e.net === true);
+  }
+  function notifyOutbox() {
+    if (outboxListener) {
+      const bad = outbox.find((o) => o.err);
+      outboxListener({ n: outbox.length, err: bad ? bad.err : '' });
+    }
+  }
+  function saveOutbox() {
+    try { localStore.set(OUTBOX_KEY, { email: (session && session.email) || '', ops: outbox }); } catch (e) {}
+    notifyOutbox();
+  }
+  async function loadOutbox() {
+    try {
+      const c = await localStore.get(OUTBOX_KEY);
+      if (c && session && c.email === session.email && Array.isArray(c.ops) && c.ops.length && !outbox.length) {
+        outbox = c.ops;
+        notifyOutbox();
+        scheduleFlush(1500);
+      }
+    } catch (e) {}
+  }
+  function scheduleFlush(ms) {
+    clearTimeout(flushTimer);
+    flushTimer = setTimeout(flush, ms);
+  }
+  function queueOp(op) {
+    const i = outbox.findIndex((o) => o.name === op.name && o.id === op.id);
+    if (i >= 0) outbox[i] = { ...op, realSeq: outbox[i].realSeq };
+    else outbox.push(op);
+    saveOutbox();
+    scheduleFlush(op.soon ? 50 : 8000);
+  }
+  async function sendOp(op) {
+    if (op.kind === 'del') {
+      await rest(`pos_docs?collection=eq.${encodeURIComponent(op.name)}&id=eq.${encodeURIComponent(op.id)}`, { method: 'DELETE', timeout: 15000 });
+      cache(op.name).delete(op.id);
+      return;
+    }
+    let data = op.data;
+    let renumbered = false;
+    if (data && data.invoice && data.invoice.temp) {
+      // Offline sale: now that we are online, take the real invoice number (one per bill).
+      let seq = op.realSeq;
+      if (!seq) {
+        const mate = outbox.find((o) => o.realSeq && o.data && o.data.billId === data.billId);
+        seq = mate ? mate.realSeq : Number(await rpc('pos_next_invoice', { fy: data.invoice.fy }));
+        outbox.forEach((o) => { if (o.data && o.data.billId === data.billId) o.realSeq = seq; });
+        saveOutbox();
+      }
+      const t = data.invoice;
+      data = { ...data, invoice: { ...makeInvoiceMeta(seq, data.timestamp, t.customerName, t.customerMobile, t.basis, t.amount), tempNo: t.no } };
+      renumbered = true;
+    }
+    const rows = await rest('pos_docs?on_conflict=collection,id&select=id,updated_at', {
+      method: 'POST',
+      headers: { Prefer: 'resolution=merge-duplicates,return=representation' },
+      body: JSON.stringify({ collection: op.name, id: op.id, data }),
+      timeout: 20000,
+    });
+    const r = rows && rows[0];
+    // updated_at '' makes the next refresh re-download this row, so the screen shows the real invoice number.
+    cache(op.name).set(op.id, { updated_at: renumbered ? '' : r ? r.updated_at : '', data });
+  }
+  async function flush() {
+    if (flushing || !session || !outbox.length) return;
+    flushing = true;
+    let netDown = false;
+    try {
+      for (const op of outbox.slice()) {
+        try {
+          await sendOp(op);
+          outbox = outbox.filter((o) => o !== op);
+          saveOutbox();
+          persist(op.name);
+        } catch (e) {
+          if (isNetErr(e)) { netDown = true; break; }
+          op.err = (e && e.message) || 'upload failed';
+          saveOutbox();
+        }
+      }
+    } finally {
+      flushing = false;
+    }
+    if (outbox.length) scheduleFlush(netDown ? 8000 : 30000);
+    else notifyOutbox();
+  }
+  if (typeof window !== 'undefined') {
+    window.addEventListener('online', () => scheduleFlush(300));
+  }
   async function upsert(name, id, data) {
     pending++;
     writeSeq++;
     try {
-      const rows = await rest('pos_docs?on_conflict=collection,id&select=id,updated_at', {
-        method: 'POST',
-        headers: { Prefer: 'resolution=merge-duplicates,return=representation' },
-        body: JSON.stringify({ collection: name, id: String(id), data }),
-      });
-      const r = rows && rows[0];
-      cache(name).set(String(id), { updated_at: r ? r.updated_at : '', data });
-      persist(name);
+      const key = String(id);
+      // Keep order: if anything is already waiting, this change waits behind it.
+      if (outbox.length) {
+        queueOp({ name, id: key, kind: 'set', data, soon: true });
+        cache(name).set(key, { updated_at: '', data });
+        persist(name);
+        return;
+      }
+      try {
+        const rows = await rest('pos_docs?on_conflict=collection,id&select=id,updated_at', {
+          method: 'POST',
+          headers: { Prefer: 'resolution=merge-duplicates,return=representation' },
+          body: JSON.stringify({ collection: name, id: key, data }),
+          timeout: 12000,
+        });
+        const r = rows && rows[0];
+        cache(name).set(key, { updated_at: r ? r.updated_at : '', data });
+        persist(name);
+      } catch (e) {
+        if (!isNetErr(e)) throw e;
+        queueOp({ name, id: key, kind: 'set', data });
+        cache(name).set(key, { updated_at: '', data });
+        persist(name);
+      }
     } finally {
       pending--;
       writeSeq++;
@@ -1043,9 +1181,23 @@ const supa = (() => {
     pending++;
     writeSeq++;
     try {
-      await rest(`pos_docs?collection=eq.${encodeURIComponent(name)}&id=eq.${encodeURIComponent(String(id))}`, { method: 'DELETE' });
-      cache(name).delete(String(id));
-      persist(name);
+      const key = String(id);
+      if (outbox.length) {
+        queueOp({ name, id: key, kind: 'del', soon: true });
+        cache(name).delete(key);
+        persist(name);
+        return;
+      }
+      try {
+        await rest(`pos_docs?collection=eq.${encodeURIComponent(name)}&id=eq.${encodeURIComponent(key)}`, { method: 'DELETE', timeout: 12000 });
+        cache(name).delete(key);
+        persist(name);
+      } catch (e) {
+        if (!isNetErr(e)) throw e;
+        queueOp({ name, id: key, kind: 'del' });
+        cache(name).delete(key);
+        persist(name);
+      }
     } finally {
       pending--;
       writeSeq++;
@@ -1097,7 +1249,11 @@ const supa = (() => {
       if (!res.ok) throw new Error(j.error || j.message || `Sync function error ${res.status}`);
       return j;
     },
-    busy: () => pending > 0,
+    busy: () => pending > 0 || outbox.length > 0,
+    outboxCount: () => outbox.length,
+    onOutbox: (fn) => { outboxListener = fn; notifyOutbox(); },
+    flushNow: () => scheduleFlush(50),
+    isNetErr,
     seq: () => writeSeq,
   };
 })();
@@ -1679,6 +1835,7 @@ function AaraaPOS() {
   const [custName, setCustName] = useState('');
   const [custMobile, setCustMobile] = useState('');
   const [soundEnabled, setSoundEnabled] = useState(soundOn());
+  const [outboxInfo, setOutboxInfo] = useState({ n: 0, err: '' });
   const [odooBusy, setOdooBusy] = useState(false);
   const [odooResult, setOdooResult] = useState(null);
   const [renameAsk, setRenameAsk] = useState(false); // two-tap confirm for renaming old 'Suit …' names
@@ -1900,6 +2057,10 @@ function AaraaPOS() {
   }
 
   function handleSignOut() {
+    if (supa.outboxCount() > 0) {
+      setToast(`${supa.outboxCount()} change${supa.outboxCount() === 1 ? ' is' : 's are'} still waiting to upload — stay signed in until the network is back`);
+      return;
+    }
     supa.signOut();
     dbRef.current = null;
     productsRef.current = [];
@@ -1944,6 +2105,17 @@ function AaraaPOS() {
       console.error('background refresh failed', e);
     }
   }, [refreshDues]);
+
+  useEffect(() => {
+    if (!cloud) return undefined;
+    let last = 0;
+    supa.onOutbox((info) => {
+      setOutboxInfo(info);
+      if (last > 0 && info.n === 0) pollCloud(); // everything uploaded: show the real invoice numbers
+      last = info.n;
+    });
+    return () => supa.onOutbox(null);
+  }, [cloud, pollCloud]);
 
   useEffect(() => {
     if (!cloud) return;
@@ -2615,7 +2787,8 @@ function AaraaPOS() {
       return;
     }
     setSaleInProgress(true);
-    if (cloud) await pollCloud(); // other staff may have just sold the same suit
+    // Other staff may have just sold the same suit. On a slow or missing network, don't wait long for this.
+    if (cloud && navigator.onLine !== false) await Promise.race([pollCloud(), new Promise((r) => setTimeout(r, 4000))]);
 
     // Re-check stock against the latest data right before committing, in case it
     // changed since items were scanned (e.g. an earlier accidental double-tap).
@@ -2651,17 +2824,27 @@ function AaraaPOS() {
     // total (the last item takes the rounding remainder) so line totals add up to the bill exactly.
     let totalLeft = cartTotal;
     let invoiceSeq = nextInvoiceSeq(salesRef.current);
+    let tempInvoice = false;
     if (needsInvoice && cloud) {
       // Staff only see today's sales, so the database hands out the next invoice number itself.
       try {
         invoiceSeq = Number(await supa.nextInvoice(invoiceFinancialYear(now)));
       } catch (e) {
-        setToast('Could not get an invoice number — check the internet and try again');
-        setSaleInProgress(false);
-        return;
+        if (!supa.isNetErr(e)) {
+          setToast('Could not get an invoice number — please try again');
+          setSaleInProgress(false);
+          return;
+        }
+        tempInvoice = true; // no network: use a temporary number, replaced by the real one on upload
       }
     }
-    const invoiceMeta = needsInvoice ? makeInvoiceMeta(invoiceSeq, now, custName.trim(), custMobileClean, partlyOnline && invoiceBasis === 'online' ? 'online' : 'full', partlyOnline && invoiceBasis === 'online' ? billSplit.online : cartTotal) : undefined;
+    const invBasis = partlyOnline && invoiceBasis === 'online' ? 'online' : 'full';
+    const invAmount = partlyOnline && invoiceBasis === 'online' ? billSplit.online : cartTotal;
+    const invoiceMeta = needsInvoice
+      ? tempInvoice
+        ? makeTempInvoiceMeta(now, custName.trim(), custMobileClean, invBasis, invAmount)
+        : makeInvoiceMeta(invoiceSeq, now, custName.trim(), custMobileClean, invBasis, invAmount)
+      : undefined;
     const newSales = cart.map((c, idx) => {
       const listTotal = c.price * c.qty;
       const isLast = idx === cart.length - 1;
@@ -2717,7 +2900,7 @@ function AaraaPOS() {
     setCustMobile('');
     setInvoiceBasis('');
     setSaleDate('');
-    setToast(`Sale recorded — ${formatINR(recordedTotal)}`);
+    setToast(cloud && supa.outboxCount() > 0 ? `Sale saved on this phone — ${formatINR(recordedTotal)}. It uploads when the network is back` : `Sale recorded — ${formatINR(recordedTotal)}`);
     setSaleInProgress(false);
     if (cloud && dueAmount > 0) refreshDues();
     if (invoiceMeta) setInvoiceItems(newSales); // show the invoice right away
@@ -3999,6 +4182,19 @@ function AaraaPOS() {
           </button>
         ))}
       </div>
+
+      {cloud && outboxInfo.n > 0 && (
+        <button
+          type="button"
+          onClick={() => supa.flushNow()}
+          className="absolute left-1/2 -translate-x-1/2 px-4 py-2 rounded-full text-xs text-white shadow-lg"
+          style={{ bottom: 84, background: outboxInfo.err ? COLORS.rust : COLORS.primary, maxWidth: '92%', zIndex: 30 }}
+        >
+          {outboxInfo.err
+            ? `${outboxInfo.n} waiting — ${String(outboxInfo.err).slice(0, 60)} · tap to retry`
+            : `${outboxInfo.n} change${outboxInfo.n === 1 ? '' : 's'} waiting to upload (no network) · tap to retry`}
+        </button>
+      )}
 
       {toast && (
         <div className="absolute top-4 left-1/2 -translate-x-1/2 px-4 py-2 rounded-full text-sm text-white shadow-lg" style={{ background: COLORS.ink, maxWidth: '90%' }}>
