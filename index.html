@@ -4751,6 +4751,7 @@ function BillDetailModal({ items, products, onClose, onEditItem, onInvoice, onZo
   const first = items[0];
   const sharedNote = items.find((s) => s.note)?.note;
   const billSplit = aggregateBillSplit(items);
+  const cashBill = !items.some((x) => x.invoice) && !(billSplit.online > 0); // cash / due bills show the rate per metre
 
   return (
     <div className="fixed inset-0 flex items-end justify-center z-10" style={{ background: 'rgba(43,36,30,0.5)' }}>
@@ -4820,7 +4821,16 @@ function BillDetailModal({ items, products, onClose, onEditItem, onInvoice, onZo
                   </div>
                   <div className="flex-1 min-w-0">
                     <div className="text-sm font-medium truncate" style={{ color: COLORS.ink }}>{s.name}</div>
-                    <div className="text-xs" style={{ color: COLORS.inkSoft }}>{formatINR(s.price)} × {s.qty}</div>
+                    <div className="text-xs" style={{ color: COLORS.inkSoft }}>
+                      {cashBill && (Number(s.qty) || 0) > 0 && Number(s.total) > 0
+                        ? (() => {
+                            // Every suit is 7.5 m: show the rate per metre, e.g. ₹600 × 7.5 mt. = ₹4,500.
+                            const meters = INVOICE_METERS_PER_SUIT * Number(s.qty);
+                            const rate = Math.round((Number(s.total) / meters) * 100) / 100;
+                            return `₹${rate.toLocaleString('en-IN', { maximumFractionDigits: 2 })} × ${meters} mt.`;
+                          })()
+                        : `${formatINR(s.price)} × ${s.qty}`}
+                    </div>
                   </div>
                   <div className="text-sm font-medium flex-shrink-0" style={{ color: COLORS.teal }}>{formatINR(s.total)}</div>
                   <Pencil size={14} color={COLORS.inkSoft} className="flex-shrink-0" />
