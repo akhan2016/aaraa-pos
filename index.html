@@ -1426,7 +1426,10 @@ function formatDay(ts) {
 }
 
 // One customer's pending bills and payments, with a button to record a payment.
-function CustomerDuesModal({ customer, onClose, onReceive }) {
+function CustomerDuesModal({ customer, onClose, onReceive, canEdit, onOpenBill, onEditPayment, onDeletePayment }) {
+  const [editPay, setEditPay] = useState(null);
+  const [delPay, setDelPay] = useState(null);
+  const [payBusy, setPayBusy] = useState(false);
   const waText = encodeURIComponent(`Hello ${customer.name || ''}, a gentle reminder from Aaraa Creation: ₹${customer.outstanding} is pending. Kindly pay at your convenience. Thank you!`);
   return (
     <div className="fixed inset-0 flex items-end justify-center z-10" style={{ background: 'rgba(43,36,30,0.5)' }}>
@@ -1475,6 +1478,11 @@ function CustomerDuesModal({ customer, onClose, onReceive }) {
                     {b.paid > 0 && b.pending > 0 && <div className="text-xs" style={{ color: COLORS.inkSoft }}>of {formatINR(b.due)}</div>}
                   </div>
                 </div>
+                {canEdit && (
+                  <button type="button" onClick={() => onOpenBill(b.id)} className="mt-2 w-full rounded-lg py-1.5 text-xs font-medium" style={{ background: COLORS.chip, color: COLORS.primary }}>
+                    Open bill — edit due or delete
+                  </button>
+                )}
               </div>
             ))}
           </div>
@@ -1483,7 +1491,7 @@ function CustomerDuesModal({ customer, onClose, onReceive }) {
               <div className="text-xs mb-1" style={{ color: COLORS.inkSoft }}>Payments received</div>
               <div className="space-y-2 mb-3">
                 {customer.payments.map((p) => (
-                  <div key={p.id} className="rounded-lg p-3 flex items-center justify-between" style={{ background: COLORS.card, border: `1px solid ${COLORS.border}` }}>
+                  <div key={p.id} className="rounded-lg p-3" style={{ background: COLORS.card, border: `1px solid ${COLORS.border}` }}>
                     <div>
                       <div className="text-sm font-medium" style={{ color: COLORS.teal }}>{formatINR((Number(p.cash) || 0) + (Number(p.online) || 0))}</div>
                       <div className="text-xs" style={{ color: COLORS.inkSoft }}>
@@ -1491,6 +1499,19 @@ function CustomerDuesModal({ customer, onClose, onReceive }) {
                         {Number(p.discount) > 0 ? ` · discount ${formatINR(p.discount)}` : ''}
                         {p.note ? ` · ${p.note}` : ''}
                       </div>
+                      {canEdit && (
+                        delPay === p.id ? (
+                          <div className="flex gap-1 mt-2">
+                            <button type="button" disabled={payBusy} onClick={async () => { setPayBusy(true); await onDeletePayment(p.id); setPayBusy(false); setDelPay(null); }} className="rounded-lg px-3 py-1 text-xs font-medium text-white" style={{ background: COLORS.rust }}>{payBusy ? 'Deleting…' : 'Yes, delete payment'}</button>
+                            <button type="button" onClick={() => setDelPay(null)} className="rounded-lg px-3 py-1 text-xs font-medium" style={{ background: COLORS.chip, color: COLORS.primary }}>Keep</button>
+                          </div>
+                        ) : (
+                          <div className="flex gap-1 mt-2">
+                            <button type="button" onClick={() => setEditPay(p)} className="rounded-lg px-3 py-1 text-xs font-medium" style={{ background: COLORS.chip, color: COLORS.primary }}>Edit</button>
+                            <button type="button" onClick={() => setDelPay(p.id)} className="rounded-lg px-3 py-1 text-xs font-medium" style={{ background: COLORS.chip, color: COLORS.rust }}>Delete</button>
+                          </div>
+                        )
+                      )}
                     </div>
                   </div>
                 ))}
@@ -1498,6 +1519,61 @@ function CustomerDuesModal({ customer, onClose, onReceive }) {
             </>
           )}
           <button type="button" onClick={onClose} className="w-full rounded-xl py-3 font-medium" style={{ background: COLORS.chip, color: COLORS.primary }}>Close</button>
+        </div>
+      </div>
+      {editPay && <EditPaymentModal payment={editPay} onClose={() => setEditPay(null)} onSave={async (v) => { const ok = await onEditPayment(editPay.id, v); if (ok) setEditPay(null); return ok; }} />}
+    </div>
+  );
+}
+
+function EditPaymentModal({ payment, onClose, onSave }) {
+  const [cash, setCash] = useState(String(Number(payment.cash) || 0));
+  const [online, setOnline] = useState(String(Number(payment.online) || 0));
+  const [discount, setDiscount] = useState(String(Number(payment.discount) || 0));
+  const [note, setNote] = useState(payment.note || '');
+  const [busy, setBusy] = useState(false);
+  const total = (Number(cash) || 0) + (Number(online) || 0);
+  const ok = !busy && total + (Number(discount) || 0) > 0 && [cash, online, discount].every((v) => Number(v || 0) >= 0);
+  return (
+    <div className="fixed inset-0 flex items-end justify-center z-20" style={{ background: 'rgba(43,36,30,0.6)' }}>
+      <div className="w-full rounded-t-2xl overflow-y-auto" style={{ background: COLORS.bg, maxHeight: '90vh' }}>
+        <div className="flex items-center justify-between px-5 pt-5 pb-2">
+          <div>
+            <div className="text-lg font-semibold" style={{ color: COLORS.ink }}>Edit payment</div>
+            <div className="text-xs" style={{ color: COLORS.inkSoft }}>{formatDay(payment.timestamp)} · changes the pending amount</div>
+          </div>
+          <button onClick={onClose}><X size={20} color={COLORS.inkSoft} /></button>
+        </div>
+        <div className="px-5 pb-5">
+          <div className="grid grid-cols-3 gap-2">
+            <Field label="Cash ₹">
+              <input type="number" inputMode="decimal" value={cash} onChange={(e) => setCash(e.target.value)} className="w-full outline-none bg-transparent text-sm" style={{ color: COLORS.ink }} />
+            </Field>
+            <Field label="Online ₹">
+              <input type="number" inputMode="decimal" value={online} onChange={(e) => setOnline(e.target.value)} className="w-full outline-none bg-transparent text-sm" style={{ color: COLORS.ink }} />
+            </Field>
+            <Field label="Discount ₹">
+              <input type="number" inputMode="decimal" value={discount} onChange={(e) => setDiscount(e.target.value)} className="w-full outline-none bg-transparent text-sm" style={{ color: COLORS.ink }} />
+            </Field>
+          </div>
+          <div className="text-xs mt-1 px-1" style={{ color: COLORS.inkSoft }}>Received {formatINR(total)}{Number(discount) > 0 ? ` + discount ${formatINR(Number(discount))}` : ''} will be counted against the dues</div>
+          <div className="mt-3 rounded-xl px-3 py-2" style={{ background: COLORS.card, border: `1px solid ${COLORS.border}` }}>
+            <div className="text-xs mb-0.5" style={{ color: COLORS.inkSoft }}>Note (optional)</div>
+            <input value={note} onChange={(e) => setNote(e.target.value)} className="w-full outline-none bg-transparent text-sm" style={{ color: COLORS.ink }} />
+          </div>
+          <button
+            type="button"
+            disabled={!ok}
+            onClick={async () => {
+              setBusy(true);
+              const r = await onSave({ cash: Number(cash) || 0, online: Number(online) || 0, discount: Number(discount) || 0, note: note.trim() });
+              if (!r) setBusy(false);
+            }}
+            className="w-full rounded-xl py-3 mt-4 font-medium text-white"
+            style={{ background: COLORS.teal, opacity: ok ? 1 : 0.5 }}
+          >
+            {busy ? 'Saving…' : 'Save changes'}
+          </button>
         </div>
       </div>
     </div>
@@ -2402,6 +2478,33 @@ function AaraaPOS() {
     return true;
   }
 
+  async function editPayment(id, { cash, online, discount, note }) {
+    const cur = paymentsRef.current;
+    if (!cur.some((x) => x.id === id)) {
+      setToast('Payment not found on this device — pull to refresh and try again');
+      return false;
+    }
+    const next = cur.map((x) => (x.id === id ? { ...x, cash, online, discount: discount > 0 ? discount : undefined, note: note || null } : x));
+    const ok = await persistPayments(next);
+    if (!ok) { setToast('Could not save the change — please try again'); return false; }
+    if (cloud) await refreshDues();
+    setToast('Payment updated');
+    return true;
+  }
+
+  async function deletePayment(id) {
+    const cur = paymentsRef.current;
+    if (!cur.some((x) => x.id === id)) {
+      setToast('Payment not found on this device — pull to refresh and try again');
+      return false;
+    }
+    const ok = await persistPayments(cur.filter((x) => x.id !== id));
+    if (!ok) { setToast('Could not delete — please try again'); return false; }
+    if (cloud) await refreshDues();
+    setToast('Payment deleted — the amount is pending again');
+    return true;
+  }
+
   async function updateSaleRecord(original, updated) {
     const qty = Math.max(0, Number(updated.qty) || 0);
     const price = Math.max(0, Number(updated.price) || 0);
@@ -2422,6 +2525,7 @@ function AaraaPOS() {
       );
       await persistProducts(nextProducts);
     }
+    if (cloud) refreshDues();
     return true;
   }
 
@@ -4235,6 +4339,10 @@ function AaraaPOS() {
           customer={duesCustomers.find((c) => c.key === duesOpenKey)}
           onClose={() => setDuesOpenKey(null)}
           onReceive={() => setReceiveKey(duesOpenKey)}
+          canEdit={!isStaff}
+          onOpenBill={(id) => setViewingBillId(id)}
+          onEditPayment={editPayment}
+          onDeletePayment={deletePayment}
         />
       )}
       {receiveKey && duesCustomers.find((c) => c.key === receiveKey) && (
